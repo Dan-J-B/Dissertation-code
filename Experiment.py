@@ -1,0 +1,706 @@
+"""Synthetic transfer-learning experiment with a layer width bottleneck sweep.
+
+Trains a lightweight MLP on synthetic source data and evaluates the
+same model on a shifted target domain while varying the width of a bottleneck
+layer. 
+
+The data-generating mechanism is intentionally simple for this early test:
+- there is a latent invariant factor z that controls the label
+- there is a nuisance factor u that varies across domains
+- the label depends only on the invariant factor, not on the nuisance factor
+- target data shifts the nuisance distribution, promoting transfer-learning risk
+- the invariant factor remains the same across domains to facilitate transfer learning capability
+"""
+
+from __future__ import annotations
+
+import os
+import random
+from dataclasses import dataclass
+from statistics import mean
+from typing import Dict, List, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+
+SEED = 15
+
+
+def set_seed(seed: int = SEED) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+@dataclass
+class DataBundle:
+    x_train: np.ndarray
+    y_train: np.ndarray
+    x_test: np.ndarray
+    y_test: np.ndarray
+
+
+class BottleneckMLP(nn.Module):
+    """MLP with a tunable bottleneck layer."""
+
+    def __init__(self, input_dim: int, hidden_dim: int, bottleneck_dim: int, output_dim: int = 1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, bottleneck_dim),
+            nn.ReLU(),
+            nn.Linear(bottleneck_dim, output_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+    def bottleneck_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Return the activations immediately after the bottleneck layer's ReLU."""
+        hidden = self.net[0](x)
+        hidden = torch.relu(hidden)
+        bottleneck = self.net[2](hidden)
+        return self.net[3](bottleneck)
+
+
+class PlainMLP(nn.Module):
+    """MLP without an explicit bottleneck layer, used for weight-decay analysis."""
+
+    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int = 1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, output_dim)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+    def hidden_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Return the activations after the hidden layer's ReLU."""
+        hidden = self.net[0](x)
+        hidden = self.net[1](hidden)
+        return hidden
+
+
+def generate_synthetic_domain(
+    n_samples: int,
+    latent_dim: int = 8,
+    nuisance_dim: int = 12,
+    input_dim: int = 20,
+    nuisance_shift: float = 0.0,
+    nuisance_scale: float = 1.0,
+    noise_std: float = 0.1,
+    seed: int = SEED,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Create a synthetic dataset with a stable label rule and domain shift.
+
+    The label depends only on the invariant latent variables z; the nuisance
+    variables u are a domain-specific distractor. Target data shifts u, creating
+    a realistic transfer setting.
+    """
+    rng = np.random.default_rng(seed)
+
+    z = rng.normal(size=(n_samples, latent_dim))
+    u = rng.normal(loc=nuisance_shift, scale=1.0, size=(n_samples, nuisance_dim))
+
+    W_z = rng.normal(0.0, 1.0, size=(latent_dim, input_dim))
+    W_u = rng.normal(0.0, 1.0, size=(nuisance_dim, input_dim))
+
+    x = z @ W_z + nuisance_scale * u @ W_u + noise_std * rng.normal(size=(n_samples, input_dim))
+    y = z[:, 0] + 0.8 * z[:, 1] - 0.4 * z[:, 2] + 0.1 * rng.normal(size=n_samples)
+
+    return x.astype(np.float32), y.astype(np.float32)
+
+
+def make_data_bundle(
+    n_source: int = 4000,
+    n_target: int = 2000,
+    source_shift: float = 0.0,
+    target_shift: float = 1.0,
+    seed: int = SEED,
+) -> Dict[str, DataBundle]:
+    """Generates source and target datasets with a covariate shift on nuisance variables."""
+    x_source, y_source = generate_synthetic_domain(n_samples=n_source, nuisance_shift=source_shift, seed=seed)
+    x_target, y_target = generate_synthetic_domain(
+        n_samples=n_target,
+        nuisance_shift=target_shift,
+        nuisance_scale=1.5,
+        seed=seed + 1,
+    )
+
+    # Split source into training and held-out test data.
+    idx = np.arange(len(x_source))
+    rng = np.random.default_rng(SEED + 2)
+    rng.shuffle(idx)
+
+    train_idx = idx[: int(0.8 * len(x_source))]
+    test_idx = idx[int(0.8 * len(x_source)) :]
+
+    source_train = DataBundle(
+        x_train=x_source[train_idx],
+        y_train=y_source[train_idx],
+        x_test=x_source[test_idx],
+        y_test=y_source[test_idx],
+    )
+
+    target_data = DataBundle(
+        x_train=np.empty((0, x_target.shape[1]), dtype=np.float32),
+        y_train=np.empty((0,), dtype=np.float32),
+        x_test=x_target,
+        y_test=y_target,
+    )
+
+    return {
+        "source": source_train,
+        "target": target_data,
+    }
+
+
+def make_loader(x: np.ndarray, y: np.ndarray, batch_size: int, shuffle: bool = True) -> DataLoader:
+    x_t = torch.from_numpy(x.astype(np.float32))
+    y_t = torch.from_numpy(y.reshape(-1, 1).astype(np.float32))
+    dataset = TensorDataset(x_t, y_t)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
+
+
+def train_model(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    hidden_dim: int,
+    bottleneck_dim: int,
+    device: torch.device,
+    batch_size: int = 128,
+    lr: float = 1e-3,
+    epochs: int = 300,
+    patience: int = 25,
+    weight_decay: float = 0.0,
+) -> Tuple[nn.Module, Dict[str, List[float]], float, float]:
+    model = BottleneckMLP(
+        input_dim=x_train.shape[1],
+        hidden_dim=hidden_dim,
+        bottleneck_dim=bottleneck_dim,
+        output_dim=1,
+    ).to(device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    loss_fn = nn.MSELoss()
+
+    train_loader = make_loader(x_train, y_train, batch_size=batch_size, shuffle=True)
+    val_loader = make_loader(x_val, y_val, batch_size=batch_size, shuffle=False)
+
+    history = {"train_loss": [], "val_loss": []}
+    best_val = float("inf")
+    best_train_loss = float("inf")
+    best_state = None
+    stale_epochs = 0
+
+    for epoch in range(epochs):
+        model.train()
+        running_loss = 0.0
+        for xb, yb in train_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+
+            optimizer.zero_grad()
+            pred = model(xb)
+            loss = loss_fn(pred, yb)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * xb.size(0)
+
+        train_loss = running_loss / len(x_train)
+        model.eval()
+        val_loss = 0.0
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb = xb.to(device)
+                yb = yb.to(device)
+                pred = model(xb)
+                val_loss += loss_fn(pred, yb).item() * xb.size(0)
+        val_loss /= len(x_val)
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+
+        if val_loss < best_val:
+            best_val = val_loss
+            best_train_loss = train_loss
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
+
+        if stale_epochs >= patience:
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    return model, history, best_val, best_train_loss
+
+
+def train_model_with_weight_decay(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    hidden_dim: int,
+    device: torch.device,
+    batch_size: int = 128,
+    lr: float = 1e-3,
+    epochs: int = 300,
+    patience: int = 25,
+    weight_decay: float = 0.0,
+) -> Tuple[nn.Module, Dict[str, List[float]], float, float]:
+    model = PlainMLP(
+        input_dim=x_train.shape[1],
+        hidden_dim=hidden_dim,
+        output_dim=1,
+    ).to(device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    loss_fn = nn.MSELoss()
+
+    train_loader = make_loader(x_train, y_train, batch_size=batch_size, shuffle=True)
+    val_loader = make_loader(x_val, y_val, batch_size=batch_size, shuffle=False)
+
+    history = {"train_loss": [], "val_loss": []}
+    best_val = float("inf")
+    best_train_loss = float("inf")
+    best_state = None
+    stale_epochs = 0
+
+    for epoch in range(epochs):
+        model.train()
+        running_loss = 0.0
+        for xb, yb in train_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+
+            optimizer.zero_grad()
+            pred = model(xb)
+            loss = loss_fn(pred, yb)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * xb.size(0)
+
+        train_loss = running_loss / len(x_train)
+        model.eval()
+        val_loss = 0.0
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb = xb.to(device)
+                yb = yb.to(device)
+                pred = model(xb)
+                val_loss += loss_fn(pred, yb).item() * xb.size(0)
+        val_loss /= len(x_val)
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+
+        if val_loss < best_val:
+            best_val = val_loss
+            best_train_loss = train_loss
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
+
+        if stale_epochs >= patience:
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    return model, history, best_val, best_train_loss
+
+
+@torch.no_grad()
+def evaluate_model(model: nn.Module, x: np.ndarray, y: np.ndarray, device: torch.device) -> float:
+    model.eval()
+    x_t = torch.from_numpy(x).to(device)
+    y_t = torch.from_numpy(y).to(device).unsqueeze(-1)
+    pred = model(x_t)
+    return nn.MSELoss()(pred, y_t).item()
+
+
+def effective_rank_from_matrix(matrix: np.ndarray) -> float:
+    """Effective rank from the singular-value spectrum of a representation matrix.
+
+    This is a smooth analogue of matrix rank, using the entropy of the
+    normalised singular values.
+    """
+    if matrix.size == 0:
+        return 0.0
+
+    s = np.linalg.svd(matrix, compute_uv=False)
+    s = np.asarray(s, dtype=np.float64)
+    if s.size == 0 or np.allclose(s, 0.0):
+        return 0.0
+
+    total = np.sum(s)
+    if total <= 0:
+        return 0.0
+
+    p = s / total
+    p = p[p > 0.0]
+    return float(np.exp(-np.sum(p * np.log(p))))
+
+
+@torch.no_grad()
+def compute_bottleneck_effective_rank(model: nn.Module, x: np.ndarray, device: torch.device) -> float:
+    """Return the effective rank of the bottleneck representation on a dataset."""
+    model.eval()
+    x_t = torch.from_numpy(x.astype(np.float32)).to(device)
+
+    if not isinstance(model, BottleneckMLP):
+        raise TypeError("compute_bottleneck_effective_rank expects a BottleneckMLP instance.")
+
+    bottleneck = model.bottleneck_features(x_t)
+    return effective_rank_from_matrix(bottleneck.detach().cpu().numpy())
+
+
+@torch.no_grad()
+def compute_weight_decay_effective_rank(model: nn.Module, x: np.ndarray, device: torch.device) -> float:
+    """Return the effective rank of the hidden representation under a weight-decay-only model."""
+    model.eval()
+    x_t = torch.from_numpy(x.astype(np.float32)).to(device)
+
+    if not isinstance(model, PlainMLP):
+        raise TypeError("compute_weight_decay_effective_rank expects a PlainMLP instance.")
+
+    hidden = model.hidden_features(x_t)
+    return effective_rank_from_matrix(hidden.detach().cpu().numpy())
+
+
+def run_bottleneck_sweep(
+    bottleneck_widths: List[int] | None = None,
+    seeds: List[int] | None = None,
+    target_shift: float = 1.0,
+) -> None:
+    if bottleneck_widths is None:
+        bottleneck_widths = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+    if seeds is None:
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, ]
+    if not bottleneck_widths or not seeds:
+        raise ValueError("At least one bottleneck width and one seed are required.")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    print(f"Bottleneck widths: {bottleneck_widths}")
+    print(f"Seeds: {seeds}")
+    print(f"Target nuisance shift: {target_shift}")
+
+    results: List[Dict[str, float]] = []
+    model: nn.Module | None = None
+    source: DataBundle | None = None
+    target: DataBundle | None = None
+
+    for width in bottleneck_widths:
+        per_seed_metrics: List[Dict[str, float]] = []
+
+        for seed in seeds:
+            set_seed(seed)
+            bundles = make_data_bundle(seed=seed, target_shift=target_shift)
+            source = bundles["source"]
+            target = bundles["target"]
+
+            model, history, val_loss, train_loss = train_model(
+                x_train=source.x_train,
+                y_train=source.y_train,
+                x_val=source.x_test,
+                y_val=source.y_test,
+                hidden_dim=32,
+                bottleneck_dim=width,
+                device=device,
+                batch_size=128,
+                lr=1e-3,
+                epochs=300,
+                patience=25,
+            )
+
+            source_test_mse = evaluate_model(model, source.x_test, source.y_test, device)
+            target_test_mse = evaluate_model(model, target.x_test, target.y_test, device)
+
+            per_seed_metrics.append(
+                {
+                    "seed": seed,
+                    "source_test_mse": source_test_mse,
+                    "target_test_mse": target_test_mse,
+                    "val_loss": val_loss,
+                    "train_loss": train_loss,
+                }
+            )
+
+        mean_source = mean(item["source_test_mse"] for item in per_seed_metrics)
+        mean_target = mean(item["target_test_mse"] for item in per_seed_metrics)
+        std_target = float(np.std([item["target_test_mse"] for item in per_seed_metrics], ddof=1)) if len(per_seed_metrics) > 1 else 0.0
+        best_target = min(per_seed_metrics, key=lambda r: r["target_test_mse"])
+
+        # Evaluate effective rank on the source and target domains using the
+        # learned bottleneck representation after training.
+        if model is None or source is None or target is None:
+            raise RuntimeError("Model, source, and target data must be available before computing effective rank.")
+
+        source_rank = compute_bottleneck_effective_rank(model, source.x_test, device)
+        target_rank = compute_bottleneck_effective_rank(model, target.x_test, device)
+
+        results.append(
+            {
+                "bottleneck": width,
+                "source_test_mse": mean_source,
+                "target_test_mse": mean_target,
+                "target_std": std_target,
+                "source_effective_rank": source_rank,
+                "target_effective_rank": target_rank,
+                "best_seed": best_target["seed"],
+                "best_target_test_mse": best_target["target_test_mse"],
+            }
+        )
+
+        print(
+            f"Width={width:>2} | mean_source_mse={mean_source:.4f} | mean_target_mse={mean_target:.4f} | "
+            f"std_target_mse={std_target:.4f} | source_eff_rank={source_rank:.2f} | target_eff_rank={target_rank:.2f} | "
+            f"best_seed={best_target['seed']}"
+        )
+
+    plt.figure(figsize=(8, 5))
+    widths = [r["bottleneck"] for r in results]
+    source_mse = [r["source_test_mse"] for r in results]
+    target_mse = [r["target_test_mse"] for r in results]
+
+    plt.plot(widths, source_mse, marker="o", label="Mean source test MSE")
+    plt.plot(widths, target_mse, marker="s", label="Mean target test MSE")
+    plt.xlabel("Bottleneck width")
+    plt.ylabel("Test MSE")
+    plt.title("Synthetic transfer-learning bottleneck sweep (seed averages)")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("bottleneck_sweep.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    source_effective_rank = [r["source_effective_rank"] for r in results]
+    target_effective_rank = [r["target_effective_rank"] for r in results]
+
+    plt.plot(widths, source_effective_rank, marker="o", label="Source effective rank")
+    plt.plot(widths, target_effective_rank, marker="s", label="Target effective rank")
+    plt.axhline(1.0, color="gray", linestyle="--", linewidth=1, alpha=0.6, label="Rank 1 baseline")
+    plt.xlabel("Bottleneck width")
+    plt.ylabel("Effective rank")
+    plt.title("Effective bottleneck rank across widths")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("bottleneck_effective_rank.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    target_mse = [r["target_test_mse"] for r in results]
+    target_effective_rank = [r["target_effective_rank"] for r in results]
+
+    plt.plot(target_effective_rank, target_mse, marker="o", linewidth=2)
+    for x, y, w in zip(target_effective_rank, target_mse, widths):
+        plt.annotate(str(w), (x, y), textcoords="offset points", xytext=(4, 4), fontsize=9)
+
+    plt.xlabel("Target effective rank")
+    plt.ylabel("Mean target test MSE")
+    plt.title("Target MSE vs effective rank")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig("mse_vs_effective_rank.png", dpi=200)
+    plt.close()
+
+    print("\nSummary:")
+    for row in results:
+        print(
+            f"bottleneck={row['bottleneck']:>2} | "
+            f"mean_source_test_mse={row['source_test_mse']:.4f} | "
+            f"mean_target_test_mse={row['target_test_mse']:.4f} | "
+            f"target_std={row['target_std']:.4f} | "
+            f"source_eff_rank={row['source_effective_rank']:.2f} | "
+            f"target_eff_rank={row['target_effective_rank']:.2f}"
+        )
+
+    best_target = min(results, key=lambda r: r["target_test_mse"])
+    print(
+        f"\nBest average target-domain performance: bottleneck={best_target['bottleneck']} with "
+        f"mean_target_test_mse={best_target['target_test_mse']:.4f}"
+    )
+
+
+def run_weight_decay_sweep(
+    weight_decay_values: List[float] | None = None,
+    seeds: List[int] | None = None,
+    target_shift: float = 1.0,
+) -> None:
+    if weight_decay_values is None:
+        weight_decay_values = [0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.25, 0.5, 1.0]
+    if seeds is None:
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000]
+    if not weight_decay_values or not seeds:
+        raise ValueError("At least one weight decay value and one seed are required.")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    print(f"Weight decay values: {weight_decay_values}")
+    print(f"Seeds: {seeds}")
+    print(f"Target nuisance shift: {target_shift}")
+
+    results: List[Dict[str, float]] = []
+    model: nn.Module | None = None
+    source: DataBundle | None = None
+    target: DataBundle | None = None
+
+    for weight_decay in weight_decay_values:
+        per_seed_metrics: List[Dict[str, float]] = []
+
+        for seed in seeds:
+            set_seed(seed)
+            bundles = make_data_bundle(seed=seed, target_shift=target_shift)
+            source = bundles["source"]
+            target = bundles["target"]
+
+            model, history, val_loss, train_loss = train_model_with_weight_decay(
+                x_train=source.x_train,
+                y_train=source.y_train,
+                x_val=source.x_test,
+                y_val=source.y_test,
+                hidden_dim=32,
+                device=device,
+                batch_size=128,
+                lr=1e-3,
+                epochs=300,
+                patience=25,
+                weight_decay=weight_decay,
+            )
+
+            source_test_mse = evaluate_model(model, source.x_test, source.y_test, device)
+            target_test_mse = evaluate_model(model, target.x_test, target.y_test, device)
+
+            per_seed_metrics.append(
+                {
+                    "seed": seed,
+                    "source_test_mse": source_test_mse,
+                    "target_test_mse": target_test_mse,
+                    "val_loss": val_loss,
+                    "train_loss": train_loss,
+                }
+            )
+
+        mean_source = mean(item["source_test_mse"] for item in per_seed_metrics)
+        mean_target = mean(item["target_test_mse"] for item in per_seed_metrics)
+        std_target = float(np.std([item["target_test_mse"] for item in per_seed_metrics], ddof=1)) if len(per_seed_metrics) > 1 else 0.0
+        best_target = min(per_seed_metrics, key=lambda r: r["target_test_mse"])
+
+        if model is None or source is None or target is None:
+            raise RuntimeError("Model, source, and target data must be available before computing effective rank.")
+
+        source_rank = compute_weight_decay_effective_rank(model, source.x_test, device)
+        target_rank = compute_weight_decay_effective_rank(model, target.x_test, device)
+
+        results.append(
+            {
+                "weight_decay": weight_decay,
+                "source_test_mse": mean_source,
+                "target_test_mse": mean_target,
+                "target_std": std_target,
+                "source_effective_rank": source_rank,
+                "target_effective_rank": target_rank,
+                "best_seed": best_target["seed"],
+                "best_target_test_mse": best_target["target_test_mse"],
+            }
+        )
+
+        print(
+            f"WD={weight_decay:>8.1e} | mean_source_mse={mean_source:.4f} | mean_target_mse={mean_target:.4f} | "
+            f"std_target_mse={std_target:.4f} | source_eff_rank={source_rank:.2f} | target_eff_rank={target_rank:.2f} | "
+            f"best_seed={best_target['seed']}"
+        )
+
+    plt.figure(figsize=(8, 5))
+    weight_decays = [r["weight_decay"] for r in results]
+    source_mse = [r["source_test_mse"] for r in results]
+    target_mse = [r["target_test_mse"] for r in results]
+
+    plt.plot(weight_decays, source_mse, marker="o", label="Mean source test MSE")
+    plt.plot(weight_decays, target_mse, marker="s", label="Mean target test MSE")
+    plt.xscale("log")
+    plt.xlabel("Weight decay")
+    plt.ylabel("Test MSE")
+    plt.title("Weight-decay regularisation sweep (seed averages)")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("weight_decay_sweep.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    source_effective_rank = [r["source_effective_rank"] for r in results]
+    target_effective_rank = [r["target_effective_rank"] for r in results]
+
+    plt.plot(weight_decays, source_effective_rank, marker="o", label="Source effective rank")
+    plt.plot(weight_decays, target_effective_rank, marker="s", label="Target effective rank")
+    plt.xscale("log")
+    plt.axhline(1.0, color="gray", linestyle="--", linewidth=1, alpha=0.6, label="Rank 1 baseline")
+    plt.xlabel("Weight decay")
+    plt.ylabel("Effective rank")
+    plt.title("Effective hidden-rank across weight decay values")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("weight_decay_effective_rank.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    target_mse = [r["target_test_mse"] for r in results]
+    target_effective_rank = [r["target_effective_rank"] for r in results]
+
+    plt.plot(target_effective_rank, target_mse, marker="o", linewidth=2)
+    for x, y, wd in zip(target_effective_rank, target_mse, weight_decays):
+        plt.annotate(f"{wd:.1e}", (x, y), textcoords="offset points", xytext=(4, 4), fontsize=9)
+
+    plt.xlabel("Target effective rank")
+    plt.ylabel("Mean target test MSE")
+    plt.title("Target MSE vs effective rank (weight decay)")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig("weight_decay_mse_vs_effective_rank.png", dpi=200)
+    plt.close()
+
+    print("\nWeight decay summary:")
+    for row in results:
+        print(
+            f"wd={row['weight_decay']:.1e} | "
+            f"mean_source_test_mse={row['source_test_mse']:.4f} | "
+            f"mean_target_test_mse={row['target_test_mse']:.4f} | "
+            f"target_std={row['target_std']:.4f} | "
+            f"source_eff_rank={row['source_effective_rank']:.2f} | "
+            f"target_eff_rank={row['target_effective_rank']:.2f}"
+        )
+
+    best_target = min(results, key=lambda r: r["target_test_mse"])
+    print(
+        f"\nBest average target-domain performance: weight_decay={best_target['weight_decay']:.1e} with "
+        f"mean_target_test_mse={best_target['target_test_mse']:.4f}"
+    )
+
+
+if __name__ == "__main__":
+    run_bottleneck_sweep()
+    run_weight_decay_sweep()
