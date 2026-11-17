@@ -387,6 +387,19 @@ def compute_weight_decay_effective_rank(model: nn.Module, x: np.ndarray, device:
     return effective_rank_from_matrix(hidden.detach().cpu().numpy())
 
 
+def ci95_from_std(values: List[float]) -> float:
+    """Approximate a 95% confidence interval half-width for the mean.
+
+    With repeated seeds, the common small-sample approximation is to use the
+    standard error of the mean: SEM = sd / sqrt(n), and then 1.96 * SEM for an
+    approximate 95% CI around the average performance.
+    """
+    if not values:
+        return 0.0
+    sd = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
+    return 1.96 * sd / np.sqrt(len(values)) if len(values) > 1 else 0.0
+
+
 def run_bottleneck_sweep(
     bottleneck_widths: List[int] | None = None,
     seeds: List[int] | None = None,
@@ -395,7 +408,7 @@ def run_bottleneck_sweep(
     if bottleneck_widths is None:
         bottleneck_widths = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, ]
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154]
     if not bottleneck_widths or not seeds:
         raise ValueError("At least one bottleneck width and one seed are required.")
 
@@ -435,38 +448,51 @@ def run_bottleneck_sweep(
 
             source_test_mse = evaluate_model(model, source.x_test, source.y_test, device)
             target_test_mse = evaluate_model(model, target.x_test, target.y_test, device)
+            source_rank = compute_bottleneck_effective_rank(model, source.x_test, device)
+            target_rank = compute_bottleneck_effective_rank(model, target.x_test, device)
 
             per_seed_metrics.append(
                 {
                     "seed": seed,
                     "source_test_mse": source_test_mse,
                     "target_test_mse": target_test_mse,
+                    "source_effective_rank": source_rank,
+                    "target_effective_rank": target_rank,
                     "val_loss": val_loss,
                     "train_loss": train_loss,
                 }
             )
 
-        mean_source = mean(item["source_test_mse"] for item in per_seed_metrics)
-        mean_target = mean(item["target_test_mse"] for item in per_seed_metrics)
-        std_target = float(np.std([item["target_test_mse"] for item in per_seed_metrics], ddof=1)) if len(per_seed_metrics) > 1 else 0.0
+        source_mse_values = [item["source_test_mse"] for item in per_seed_metrics]
+        target_mse_values = [item["target_test_mse"] for item in per_seed_metrics]
+        source_rank_values = [item["source_effective_rank"] for item in per_seed_metrics]
+        target_rank_values = [item["target_effective_rank"] for item in per_seed_metrics]
+
+        mean_source = mean(source_mse_values)
+        mean_target = mean(target_mse_values)
+        source_std = float(np.std(source_mse_values, ddof=1)) if len(source_mse_values) > 1 else 0.0
+        target_std = float(np.std(target_mse_values, ddof=1)) if len(target_mse_values) > 1 else 0.0
+        source_ci95 = ci95_from_std(source_mse_values)
+        target_ci95 = ci95_from_std(target_mse_values)
+        source_rank_mean = mean(source_rank_values)
+        target_rank_mean = mean(target_rank_values)
+        source_rank_ci95 = ci95_from_std(source_rank_values)
+        target_rank_ci95 = ci95_from_std(target_rank_values)
         best_target = min(per_seed_metrics, key=lambda r: r["target_test_mse"])
-
-        # Evaluate effective rank on the source and target domains using the
-        # learned bottleneck representation after training.
-        if model is None or source is None or target is None:
-            raise RuntimeError("Model, source, and target data must be available before computing effective rank.")
-
-        source_rank = compute_bottleneck_effective_rank(model, source.x_test, device)
-        target_rank = compute_bottleneck_effective_rank(model, target.x_test, device)
 
         results.append(
             {
                 "bottleneck": width,
                 "source_test_mse": mean_source,
                 "target_test_mse": mean_target,
-                "target_std": std_target,
-                "source_effective_rank": source_rank,
-                "target_effective_rank": target_rank,
+                "source_std": source_std,
+                "target_std": target_std,
+                "source_ci95": source_ci95,
+                "target_ci95": target_ci95,
+                "source_effective_rank": source_rank_mean,
+                "target_effective_rank": target_rank_mean,
+                "source_rank_ci95": source_rank_ci95,
+                "target_rank_ci95": target_rank_ci95,
                 "best_seed": best_target["seed"],
                 "best_target_test_mse": best_target["target_test_mse"],
             }
@@ -474,7 +500,7 @@ def run_bottleneck_sweep(
 
         print(
             f"Width={width:>2} | mean_source_mse={mean_source:.4f} | mean_target_mse={mean_target:.4f} | "
-            f"std_target_mse={std_target:.4f} | source_eff_rank={source_rank:.2f} | target_eff_rank={target_rank:.2f} | "
+            f"std_target_mse={target_std:.4f} | source_eff_rank={source_rank_mean:.2f} | target_eff_rank={target_rank_mean:.2f} | "
             f"best_seed={best_target['seed']}"
         )
 
@@ -482,12 +508,14 @@ def run_bottleneck_sweep(
     widths = [r["bottleneck"] for r in results]
     source_mse = [r["source_test_mse"] for r in results]
     target_mse = [r["target_test_mse"] for r in results]
+    source_ci = [r["source_ci95"] for r in results]
+    target_ci = [r["target_ci95"] for r in results]
 
-    plt.plot(widths, source_mse, marker="o", label="Mean source test MSE")
-    plt.plot(widths, target_mse, marker="s", label="Mean target test MSE")
+    plt.errorbar(widths, source_mse, yerr=source_ci, fmt="o-", capsize=4, label="Mean source test MSE ± 95% CI")
+    plt.errorbar(widths, target_mse, yerr=target_ci, fmt="s-", capsize=4, label="Mean target test MSE ± 95% CI")
     plt.xlabel("Bottleneck width")
     plt.ylabel("Test MSE")
-    plt.title("Synthetic transfer-learning bottleneck sweep (seed averages)")
+    plt.title("Synthetic transfer-learning bottleneck sweep (mean ± 95% CI across seeds)")
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -497,13 +525,15 @@ def run_bottleneck_sweep(
     plt.figure(figsize=(8, 5))
     source_effective_rank = [r["source_effective_rank"] for r in results]
     target_effective_rank = [r["target_effective_rank"] for r in results]
+    source_rank_ci = [r["source_rank_ci95"] for r in results]
+    target_rank_ci = [r["target_rank_ci95"] for r in results]
 
-    plt.plot(widths, source_effective_rank, marker="o", label="Source effective rank")
-    plt.plot(widths, target_effective_rank, marker="s", label="Target effective rank")
+    plt.errorbar(widths, source_effective_rank, yerr=source_rank_ci, fmt="o-", capsize=4, label="Source effective rank ± 95% CI")
+    plt.errorbar(widths, target_effective_rank, yerr=target_rank_ci, fmt="s-", capsize=4, label="Target effective rank ± 95% CI")
     plt.axhline(1.0, color="gray", linestyle="--", linewidth=1, alpha=0.6, label="Rank 1 baseline")
     plt.xlabel("Bottleneck width")
     plt.ylabel("Effective rank")
-    plt.title("Effective bottleneck rank across widths")
+    plt.title("Effective bottleneck rank across widths (mean ± 95% CI)")
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -513,14 +543,24 @@ def run_bottleneck_sweep(
     plt.figure(figsize=(8, 5))
     target_mse = [r["target_test_mse"] for r in results]
     target_effective_rank = [r["target_effective_rank"] for r in results]
+    target_mse_ci = [r["target_ci95"] for r in results]
+    target_rank_ci = [r["target_rank_ci95"] for r in results]
 
-    plt.plot(target_effective_rank, target_mse, marker="o", linewidth=2)
+    plt.errorbar(
+        target_effective_rank,
+        target_mse,
+        xerr=target_rank_ci,
+        yerr=target_mse_ci,
+        fmt="o-",
+        capsize=4,
+        linewidth=2,
+    )
     for x, y, w in zip(target_effective_rank, target_mse, widths):
         plt.annotate(str(w), (x, y), textcoords="offset points", xytext=(4, 4), fontsize=9)
 
     plt.xlabel("Target effective rank")
     plt.ylabel("Mean target test MSE")
-    plt.title("Target MSE vs effective rank")
+    plt.title("Target MSE vs effective rank (mean ± 95% CI)")
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig("mse_vs_effective_rank.png", dpi=200)
@@ -592,36 +632,51 @@ def run_weight_decay_sweep(
 
             source_test_mse = evaluate_model(model, source.x_test, source.y_test, device)
             target_test_mse = evaluate_model(model, target.x_test, target.y_test, device)
+            source_rank = compute_weight_decay_effective_rank(model, source.x_test, device)
+            target_rank = compute_weight_decay_effective_rank(model, target.x_test, device)
 
             per_seed_metrics.append(
                 {
                     "seed": seed,
                     "source_test_mse": source_test_mse,
                     "target_test_mse": target_test_mse,
+                    "source_effective_rank": source_rank,
+                    "target_effective_rank": target_rank,
                     "val_loss": val_loss,
                     "train_loss": train_loss,
                 }
             )
 
-        mean_source = mean(item["source_test_mse"] for item in per_seed_metrics)
-        mean_target = mean(item["target_test_mse"] for item in per_seed_metrics)
-        std_target = float(np.std([item["target_test_mse"] for item in per_seed_metrics], ddof=1)) if len(per_seed_metrics) > 1 else 0.0
+        source_mse_values = [item["source_test_mse"] for item in per_seed_metrics]
+        target_mse_values = [item["target_test_mse"] for item in per_seed_metrics]
+        source_rank_values = [item["source_effective_rank"] for item in per_seed_metrics]
+        target_rank_values = [item["target_effective_rank"] for item in per_seed_metrics]
+
+        mean_source = mean(source_mse_values)
+        mean_target = mean(target_mse_values)
+        source_std = float(np.std(source_mse_values, ddof=1)) if len(source_mse_values) > 1 else 0.0
+        target_std = float(np.std(target_mse_values, ddof=1)) if len(target_mse_values) > 1 else 0.0
+        source_ci95 = ci95_from_std(source_mse_values)
+        target_ci95 = ci95_from_std(target_mse_values)
+        source_rank_mean = mean(source_rank_values)
+        target_rank_mean = mean(target_rank_values)
+        source_rank_ci95 = ci95_from_std(source_rank_values)
+        target_rank_ci95 = ci95_from_std(target_rank_values)
         best_target = min(per_seed_metrics, key=lambda r: r["target_test_mse"])
-
-        if model is None or source is None or target is None:
-            raise RuntimeError("Model, source, and target data must be available before computing effective rank.")
-
-        source_rank = compute_weight_decay_effective_rank(model, source.x_test, device)
-        target_rank = compute_weight_decay_effective_rank(model, target.x_test, device)
 
         results.append(
             {
                 "weight_decay": weight_decay,
                 "source_test_mse": mean_source,
                 "target_test_mse": mean_target,
-                "target_std": std_target,
-                "source_effective_rank": source_rank,
-                "target_effective_rank": target_rank,
+                "source_std": source_std,
+                "target_std": target_std,
+                "source_ci95": source_ci95,
+                "target_ci95": target_ci95,
+                "source_effective_rank": source_rank_mean,
+                "target_effective_rank": target_rank_mean,
+                "source_rank_ci95": source_rank_ci95,
+                "target_rank_ci95": target_rank_ci95,
                 "best_seed": best_target["seed"],
                 "best_target_test_mse": best_target["target_test_mse"],
             }
@@ -629,7 +684,7 @@ def run_weight_decay_sweep(
 
         print(
             f"WD={weight_decay:>8.1e} | mean_source_mse={mean_source:.4f} | mean_target_mse={mean_target:.4f} | "
-            f"std_target_mse={std_target:.4f} | source_eff_rank={source_rank:.2f} | target_eff_rank={target_rank:.2f} | "
+            f"std_target_mse={target_std:.4f} | source_eff_rank={source_rank_mean:.2f} | target_eff_rank={target_rank_mean:.2f} | "
             f"best_seed={best_target['seed']}"
         )
 
@@ -637,13 +692,15 @@ def run_weight_decay_sweep(
     weight_decays = [r["weight_decay"] for r in results]
     source_mse = [r["source_test_mse"] for r in results]
     target_mse = [r["target_test_mse"] for r in results]
+    source_ci = [r["source_ci95"] for r in results]
+    target_ci = [r["target_ci95"] for r in results]
 
-    plt.plot(weight_decays, source_mse, marker="o", label="Mean source test MSE")
-    plt.plot(weight_decays, target_mse, marker="s", label="Mean target test MSE")
+    plt.errorbar(weight_decays, source_mse, yerr=source_ci, fmt="o-", capsize=4, label="Mean source test MSE ± 95% CI")
+    plt.errorbar(weight_decays, target_mse, yerr=target_ci, fmt="s-", capsize=4, label="Mean target test MSE ± 95% CI")
     plt.xscale("log")
     plt.xlabel("Weight decay")
     plt.ylabel("Test MSE")
-    plt.title("Weight-decay regularisation sweep (seed averages)")
+    plt.title("Weight-decay regularisation sweep (mean ± 95% CI across seeds)")
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -653,14 +710,16 @@ def run_weight_decay_sweep(
     plt.figure(figsize=(8, 5))
     source_effective_rank = [r["source_effective_rank"] for r in results]
     target_effective_rank = [r["target_effective_rank"] for r in results]
+    source_rank_ci = [r["source_rank_ci95"] for r in results]
+    target_rank_ci = [r["target_rank_ci95"] for r in results]
 
-    plt.plot(weight_decays, source_effective_rank, marker="o", label="Source effective rank")
-    plt.plot(weight_decays, target_effective_rank, marker="s", label="Target effective rank")
+    plt.errorbar(weight_decays, source_effective_rank, yerr=source_rank_ci, fmt="o-", capsize=4, label="Source effective rank ± 95% CI")
+    plt.errorbar(weight_decays, target_effective_rank, yerr=target_rank_ci, fmt="s-", capsize=4, label="Target effective rank ± 95% CI")
     plt.xscale("log")
     plt.axhline(1.0, color="gray", linestyle="--", linewidth=1, alpha=0.6, label="Rank 1 baseline")
     plt.xlabel("Weight decay")
     plt.ylabel("Effective rank")
-    plt.title("Effective hidden-rank across weight decay values")
+    plt.title("Effective hidden-rank across weight decay values (mean ± 95% CI)")
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -670,14 +729,24 @@ def run_weight_decay_sweep(
     plt.figure(figsize=(8, 5))
     target_mse = [r["target_test_mse"] for r in results]
     target_effective_rank = [r["target_effective_rank"] for r in results]
+    target_mse_ci = [r["target_ci95"] for r in results]
+    target_rank_ci = [r["target_rank_ci95"] for r in results]
 
-    plt.plot(target_effective_rank, target_mse, marker="o", linewidth=2)
+    plt.errorbar(
+        target_effective_rank,
+        target_mse,
+        xerr=target_rank_ci,
+        yerr=target_mse_ci,
+        fmt="o-",
+        capsize=4,
+        linewidth=2,
+    )
     for x, y, wd in zip(target_effective_rank, target_mse, weight_decays):
         plt.annotate(f"{wd:.1e}", (x, y), textcoords="offset points", xytext=(4, 4), fontsize=9)
 
     plt.xlabel("Target effective rank")
     plt.ylabel("Mean target test MSE")
-    plt.title("Target MSE vs effective rank (weight decay)")
+    plt.title("Target MSE vs effective rank (mean ± 95% CI)")
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig("weight_decay_mse_vs_effective_rank.png", dpi=200)
