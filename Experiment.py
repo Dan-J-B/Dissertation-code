@@ -408,7 +408,7 @@ def run_bottleneck_sweep(
     if bottleneck_widths is None:
         bottleneck_widths = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154]
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154, 2265, 2376, 2487, 2598, 2709, 2820, 2931, 3042, 3153, 3264, 3375, 3486, 3597, 3708, 3819, 3930]
     if not bottleneck_widths or not seeds:
         raise ValueError("At least one bottleneck width and one seed are required.")
 
@@ -592,7 +592,7 @@ def run_weight_decay_sweep(
     if weight_decay_values is None:
         weight_decay_values = [0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.25, 0.5, 1.0]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000]
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154, 2265, 2376, 2487, 2598, 2709, 2820, 2931, 3042, 3153, 3264, 3375, 3486, 3597, 3708, 3819, 3930]
     if not weight_decay_values or not seeds:
         raise ValueError("At least one weight decay value and one seed are required.")
 
