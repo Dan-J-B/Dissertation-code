@@ -72,7 +72,7 @@ class BottleneckMLP(nn.Module):
 
 
 class PlainMLP(nn.Module):
-    """MLP without an explicit bottleneck layer, used for weight-decay analysis."""
+    """MLP without an explicit bottleneck layer, used for weight-decay or dropout analysis."""
 
     def __init__(self, input_dim: int, hidden_dim: int, output_dim: int = 1):
         super().__init__()
@@ -103,20 +103,27 @@ def generate_synthetic_domain(
     nuisance_scale: float = 1.0,
     noise_std: float = 0.1,
     seed: int = SEED,
+    W_z: np.ndarray | None = None,
+    W_u: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Create a synthetic dataset with a stable label rule and domain shift.
+    """Create a synthetic dataset with a stable regression rule and domain shift.
 
-    The label depends only on the invariant latent variables z; the nuisance
+    The response depends only on the invariant latent variables z; the nuisance
     variables u are a domain-specific distractor. Target data shifts u, creating
-    a realistic transfer setting.
+    a transfer setting.
+
+    W_z and W_u may be supplied so source and target reuse exactly the same
+    latent-to-feature and nuisance-to-feature mixing matrices.
     """
     rng = np.random.default_rng(seed)
 
     z = rng.normal(size=(n_samples, latent_dim))
     u = rng.normal(loc=nuisance_shift, scale=1.0, size=(n_samples, nuisance_dim))
 
-    W_z = rng.normal(0.0, 1.0, size=(latent_dim, input_dim))
-    W_u = rng.normal(0.0, 1.0, size=(nuisance_dim, input_dim))
+    if W_z is None:
+        W_z = rng.normal(0.0, 1.0, size=(latent_dim, input_dim))
+    if W_u is None:
+        W_u = rng.normal(0.0, 1.0, size=(nuisance_dim, input_dim))
 
     x = z @ W_z + nuisance_scale * u @ W_u + noise_std * rng.normal(size=(n_samples, input_dim))
     y = z[:, 0] + 0.8 * z[:, 1] - 0.4 * z[:, 2] + 0.1 * rng.normal(size=n_samples)
@@ -132,12 +139,24 @@ def make_data_bundle(
     seed: int = SEED,
 ) -> Dict[str, DataBundle]:
     """Generates source and target datasets with a covariate shift on nuisance variables."""
-    x_source, y_source = generate_synthetic_domain(n_samples=n_source, nuisance_shift=source_shift, seed=seed)
+    rng = np.random.default_rng(seed)
+    W_z = rng.normal(0.0, 1.0, size=(8, 20))
+    W_u = rng.normal(0.0, 1.0, size=(12, 20))
+
+    x_source, y_source = generate_synthetic_domain(
+        n_samples=n_source,
+        nuisance_shift=source_shift,
+        seed=seed,
+        W_z=W_z,
+        W_u=W_u,
+    )
     x_target, y_target = generate_synthetic_domain(
         n_samples=n_target,
         nuisance_shift=target_shift,
         nuisance_scale=1.5,
-        seed=seed + 1,
+        seed=seed+1,
+        W_z=W_z,
+        W_u=W_u,
     )
 
     # Split source into training and held-out test data.
@@ -196,7 +215,7 @@ def train_model(
         output_dim=1,
     ).to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.MSELoss()
 
     train_loader = make_loader(x_train, y_train, batch_size=batch_size, shuffle=True)
@@ -272,7 +291,7 @@ def train_model_with_weight_decay(
         output_dim=1,
     ).to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.MSELoss()
 
     train_loader = make_loader(x_train, y_train, batch_size=batch_size, shuffle=True)
@@ -408,7 +427,7 @@ def run_bottleneck_sweep(
     if bottleneck_widths is None:
         bottleneck_widths = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154, 2265, 2376, 2487, 2598, 2709, 2820, 2931, 3042, 3153, 3264, 3375, 3486, 3597, 3708, 3819, 3930]
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154]
     if not bottleneck_widths or not seeds:
         raise ValueError("At least one bottleneck width and one seed are required.")
 
@@ -590,9 +609,9 @@ def run_weight_decay_sweep(
     target_shift: float = 1.0,
 ) -> None:
     if weight_decay_values is None:
-        weight_decay_values = [0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.25, 0.5, 1.0]
+        weight_decay_values = [0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 1.0, 10.0]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154, 2265, 2376, 2487, 2598, 2709, 2820, 2931, 3042, 3153, 3264, 3375, 3486, 3597, 3708, 3819, 3930]
+        seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154]
     if not weight_decay_values or not seeds:
         raise ValueError("At least one weight decay value and one seed are required.")
 
