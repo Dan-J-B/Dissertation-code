@@ -609,7 +609,7 @@ def run_weight_decay_sweep(
     target_shift: float = 1.0,
 ) -> None:
     if weight_decay_values is None:
-        weight_decay_values = [0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 1.0, 10.0]
+        weight_decay_values = [1e-10, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 1.0, 10.0]
     if seeds is None:
         seeds = [15, 21, 42, 67, 88, 123, 196, 313, 400, 567, 680, 712, 808, 927, 1000, 1111, 1234, 1357, 1468, 1599, 1700, 1821, 1932, 2043, 2154]
     if not weight_decay_values or not seeds:
