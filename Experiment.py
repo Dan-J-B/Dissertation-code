@@ -116,10 +116,11 @@ class PlainMLP(nn.Module):
         return self.net(x)
 
     def hidden_features(self, x: torch.Tensor) -> torch.Tensor:
-        """Return the activations after the hidden layer's ReLU."""
+        """Return the activations immediately before the output layer."""
         hidden = self.net[0](x)
         hidden = self.net[1](hidden)
-        return hidden
+        hidden = self.net[2](hidden)
+        return self.net[3](hidden)
 
 
 def generate_synthetic_domain(
@@ -231,7 +232,7 @@ def train_model(
     device: torch.device,
     batch_size: int = 128,
     lr: float = 1e-3,
-    epochs: int = 300,
+    epochs: int = 400,
     patience: int = 25,
     weight_decay: float = 0.0,
 ) -> Tuple[nn.Module, Dict[str, List[float]], float, float]:
@@ -291,6 +292,7 @@ def train_model(
             stale_epochs += 1
 
         if stale_epochs >= patience:
+            print(f"Early stopping at epoch {epoch + 1} due to no improvement in validation loss for {patience} epochs.")
             break
 
     if best_state is not None:
@@ -308,7 +310,7 @@ def train_model_with_weight_decay(
     device: torch.device,
     batch_size: int = 128,
     lr: float = 1e-3,
-    epochs: int = 300,
+    epochs: int = 400,
     patience: int = 25,
     weight_decay: float = 0.0,
 ) -> Tuple[nn.Module, Dict[str, List[float]], float, float]:
@@ -454,7 +456,7 @@ def run_bottleneck_sweep(
     if bottleneck_widths is None:
         bottleneck_widths = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88]
+        seeds = [15, 21, 42, 67, 88, 99, 123, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
     if not bottleneck_widths or not seeds:
         raise ValueError("At least one bottleneck width and one seed are required.")
 
@@ -488,7 +490,7 @@ def run_bottleneck_sweep(
                 device=device,
                 batch_size=128,
                 lr=1e-3,
-                epochs=300,
+                epochs=400,
                 patience=25,
             )
 
@@ -496,6 +498,9 @@ def run_bottleneck_sweep(
             target_test_mse = evaluate_model(model, target.x_test, target.y_test, device)
             source_rank = compute_bottleneck_effective_rank(model, source.x_test, device)
             target_rank = compute_bottleneck_effective_rank(model, target.x_test, device)
+            mean_principal_angle, normalised_mean_alignment = compute_pca_subspace_metrics(
+                model, source.x_test, target.x_test, device
+            )
 
             per_seed_metrics.append(
                 {
@@ -504,6 +509,8 @@ def run_bottleneck_sweep(
                     "target_test_mse": target_test_mse,
                     "source_effective_rank": source_rank,
                     "target_effective_rank": target_rank,
+                    "mean_principal_angle": mean_principal_angle,
+                    "normalised_mean_alignment": normalised_mean_alignment,
                     "val_loss": val_loss,
                     "train_loss": train_loss,
                 }
@@ -513,6 +520,8 @@ def run_bottleneck_sweep(
         target_mse_values = [item["target_test_mse"] for item in per_seed_metrics]
         source_rank_values = [item["source_effective_rank"] for item in per_seed_metrics]
         target_rank_values = [item["target_effective_rank"] for item in per_seed_metrics]
+        principal_angle_values = [item["mean_principal_angle"] for item in per_seed_metrics]
+        alignment_values = [item["normalised_mean_alignment"] for item in per_seed_metrics]
 
         mean_source = mean(source_mse_values)
         mean_target = mean(target_mse_values)
@@ -524,6 +533,10 @@ def run_bottleneck_sweep(
         target_rank_mean = mean(target_rank_values)
         source_rank_ci95 = ci95_from_std(source_rank_values)
         target_rank_ci95 = ci95_from_std(target_rank_values)
+        principal_angle_mean = mean(principal_angle_values)
+        principal_angle_ci95 = ci95_from_std(principal_angle_values)
+        alignment_mean = mean(alignment_values)
+        alignment_ci95 = ci95_from_std(alignment_values)
         best_target = min(per_seed_metrics, key=lambda r: r["target_test_mse"])
 
         results.append(
@@ -539,6 +552,10 @@ def run_bottleneck_sweep(
                 "target_effective_rank": target_rank_mean,
                 "source_rank_ci95": source_rank_ci95,
                 "target_rank_ci95": target_rank_ci95,
+                "mean_principal_angle": principal_angle_mean,
+                "principal_angle_ci95": principal_angle_ci95,
+                "normalised_mean_alignment": alignment_mean,
+                "alignment_ci95": alignment_ci95,
                 "best_seed": best_target["seed"],
                 "best_target_test_mse": best_target["target_test_mse"],
             }
@@ -612,6 +629,50 @@ def run_bottleneck_sweep(
     plt.savefig("mse_vs_effective_rank.png", dpi=200)
     plt.close()
 
+    plt.figure(figsize=(8, 5))
+    mean_principal_angle = [r["mean_principal_angle"] for r in results]
+    normalised_mean_alignment = [r["normalised_mean_alignment"] for r in results]
+    angle_ci = [r["principal_angle_ci95"] for r in results]
+    alignment_ci = [r["alignment_ci95"] for r in results]
+
+    plt.errorbar(widths, mean_principal_angle, yerr=angle_ci, fmt="o-", capsize=4,
+                 label="Mean principal angle ± 95% CI")
+    plt.xlabel("Bottleneck width")
+    plt.ylabel("Mean principal angle (degrees)")
+    plt.title("Source-target final-subspace angle across bottleneck widths")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("bottleneck_pca_principal_angle.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    plt.errorbar(widths, normalised_mean_alignment, yerr=alignment_ci, fmt="o-", capsize=4,
+                 label="Normalised mean alignment ± 95% CI")
+    plt.xlabel("Bottleneck width")
+    plt.ylabel("Normalised mean alignment")
+    plt.ylim(0.0, 1.05)
+    plt.title("Source-target final-subspace alignment across bottleneck widths")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("bottleneck_pca_alignment.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    plt.errorbar(normalised_mean_alignment, target_mse,
+                 xerr=alignment_ci, yerr=target_mse_ci,
+                 fmt="o-", capsize=4, linewidth=2)
+    for x, y, w in zip(normalised_mean_alignment, target_mse, widths):
+        plt.annotate(str(w), (x, y), textcoords="offset points", xytext=(4, 4), fontsize=9)
+    plt.xlabel("Normalised mean alignment")
+    plt.ylabel("Mean target test MSE")
+    plt.title("Target MSE vs source-target final-subspace alignment")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig("bottleneck_mse_vs_pca_alignment.png", dpi=200)
+    plt.close()
+
     print("\nSummary:")
     for row in results:
         print(
@@ -621,6 +682,8 @@ def run_bottleneck_sweep(
             f"target_std={row['target_std']:.4f} | "
             f"source_eff_rank={row['source_effective_rank']:.2f} | "
             f"target_eff_rank={row['target_effective_rank']:.2f}"
+            f" | mean_principal_angle={row['mean_principal_angle']:.2f}deg"
+            f" | normalised_mean_alignment={row['normalised_mean_alignment']:.4f}"
         )
 
     best_target = min(results, key=lambda r: r["target_test_mse"])
@@ -638,7 +701,7 @@ def run_weight_decay_sweep(
     if weight_decay_values is None:
         weight_decay_values = [1e-10, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 0.5, 1.0, 10.0]
     if seeds is None:
-        seeds = [15, 21, 42, 67, 88]
+        seeds = [15, 21, 42, 67, 88, 99, 123, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
     if not weight_decay_values or not seeds:
         raise ValueError("At least one weight decay value and one seed are required.")
 
@@ -671,7 +734,7 @@ def run_weight_decay_sweep(
                 device=device,
                 batch_size=128,
                 lr=1e-3,
-                epochs=300,
+                epochs=400,
                 patience=25,
                 weight_decay=weight_decay,
             )
@@ -680,6 +743,9 @@ def run_weight_decay_sweep(
             target_test_mse = evaluate_model(model, target.x_test, target.y_test, device)
             source_rank = compute_weight_decay_effective_rank(model, source.x_test, device)
             target_rank = compute_weight_decay_effective_rank(model, target.x_test, device)
+            mean_principal_angle, normalised_mean_alignment = compute_pca_subspace_metrics(
+                model, source.x_test, target.x_test, device
+            )
 
             per_seed_metrics.append(
                 {
@@ -688,6 +754,8 @@ def run_weight_decay_sweep(
                     "target_test_mse": target_test_mse,
                     "source_effective_rank": source_rank,
                     "target_effective_rank": target_rank,
+                    "mean_principal_angle": mean_principal_angle,
+                    "normalised_mean_alignment": normalised_mean_alignment,
                     "val_loss": val_loss,
                     "train_loss": train_loss,
                 }
@@ -697,6 +765,8 @@ def run_weight_decay_sweep(
         target_mse_values = [item["target_test_mse"] for item in per_seed_metrics]
         source_rank_values = [item["source_effective_rank"] for item in per_seed_metrics]
         target_rank_values = [item["target_effective_rank"] for item in per_seed_metrics]
+        principal_angle_values = [item["mean_principal_angle"] for item in per_seed_metrics]
+        alignment_values = [item["normalised_mean_alignment"] for item in per_seed_metrics]
 
         mean_source = mean(source_mse_values)
         mean_target = mean(target_mse_values)
@@ -708,6 +778,10 @@ def run_weight_decay_sweep(
         target_rank_mean = mean(target_rank_values)
         source_rank_ci95 = ci95_from_std(source_rank_values)
         target_rank_ci95 = ci95_from_std(target_rank_values)
+        principal_angle_mean = mean(principal_angle_values)
+        principal_angle_ci95 = ci95_from_std(principal_angle_values)
+        alignment_mean = mean(alignment_values)
+        alignment_ci95 = ci95_from_std(alignment_values)
         best_target = min(per_seed_metrics, key=lambda r: r["target_test_mse"])
 
         results.append(
@@ -723,6 +797,10 @@ def run_weight_decay_sweep(
                 "target_effective_rank": target_rank_mean,
                 "source_rank_ci95": source_rank_ci95,
                 "target_rank_ci95": target_rank_ci95,
+                "mean_principal_angle": principal_angle_mean,
+                "principal_angle_ci95": principal_angle_ci95,
+                "normalised_mean_alignment": alignment_mean,
+                "alignment_ci95": alignment_ci95,
                 "best_seed": best_target["seed"],
                 "best_target_test_mse": best_target["target_test_mse"],
             }
@@ -798,6 +876,52 @@ def run_weight_decay_sweep(
     plt.savefig("weight_decay_mse_vs_effective_rank.png", dpi=200)
     plt.close()
 
+    plt.figure(figsize=(8, 5))
+    mean_principal_angle = [r["mean_principal_angle"] for r in results]
+    normalised_mean_alignment = [r["normalised_mean_alignment"] for r in results]
+    angle_ci = [r["principal_angle_ci95"] for r in results]
+    alignment_ci = [r["alignment_ci95"] for r in results]
+
+    plt.errorbar(weight_decays, mean_principal_angle, yerr=angle_ci, fmt="o-", capsize=4,
+                 label="Mean principal angle ± 95% CI")
+    plt.xscale("log")
+    plt.xlabel("Weight decay")
+    plt.ylabel("Mean principal angle (degrees)")
+    plt.title("Source-target final-subspace angle across weight decay")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("weight_decay_pca_principal_angle.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    plt.errorbar(weight_decays, normalised_mean_alignment, yerr=alignment_ci, fmt="o-", capsize=4,
+                 label="Normalised mean alignment ± 95% CI")
+    plt.xscale("log")
+    plt.xlabel("Weight decay")
+    plt.ylabel("Normalised mean alignment")
+    plt.ylim(0.0, 1.05)
+    plt.title("Source-target final-subspace alignment across weight decay")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("weight_decay_pca_alignment.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 5))
+    plt.errorbar(normalised_mean_alignment, target_mse,
+                 xerr=alignment_ci, yerr=target_mse_ci,
+                 fmt="o-", capsize=4, linewidth=2)
+    for x, y, wd in zip(normalised_mean_alignment, target_mse, weight_decays):
+        plt.annotate(f"{wd:.1e}", (x, y), textcoords="offset points", xytext=(4, 4), fontsize=9)
+    plt.xlabel("Normalised mean alignment")
+    plt.ylabel("Mean target test MSE")
+    plt.title("Target MSE vs source-target final-subspace alignment")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig("weight_decay_mse_vs_pca_alignment.png", dpi=200)
+    plt.close()
+
     print("\nWeight decay summary:")
     for row in results:
         print(
@@ -807,6 +931,8 @@ def run_weight_decay_sweep(
             f"target_std={row['target_std']:.4f} | "
             f"source_eff_rank={row['source_effective_rank']:.2f} | "
             f"target_eff_rank={row['target_effective_rank']:.2f}"
+            f" | mean_principal_angle={row['mean_principal_angle']:.2f}deg"
+            f" | normalised_mean_alignment={row['normalised_mean_alignment']:.4f}"
         )
 
     best_target = min(results, key=lambda r: r["target_test_mse"])
@@ -814,6 +940,78 @@ def run_weight_decay_sweep(
         f"\nBest average target-domain performance: weight_decay={best_target['weight_decay']:.1e} with "
         f"mean_target_test_mse={best_target['target_test_mse']:.4f}"
     )
+
+
+def pca_components(matrix: np.ndarray, variance_target: float = 0.95) -> np.ndarray:
+    """Return orthonormal PCA component directions retaining a target variance fraction."""
+    matrix = np.asarray(matrix, dtype=np.float64)
+    if matrix.size == 0:
+        return np.empty((matrix.shape[1] if matrix.ndim == 2 else 0, 0), dtype=np.float64)
+
+    centered = matrix - np.mean(matrix, axis=0, keepdims=True)
+    _, singular_values, vt = np.linalg.svd(centered, full_matrices=False)
+    if singular_values.size == 0:
+        return np.empty((matrix.shape[1], 0), dtype=np.float64)
+
+    explained_variance = singular_values**2
+    total_variance = float(np.sum(explained_variance))
+    if total_variance <= 0.0:
+        return np.empty((matrix.shape[1], 0), dtype=np.float64)
+
+    cumulative_fraction = np.cumsum(explained_variance) / total_variance
+    component_count = int(np.searchsorted(cumulative_fraction, variance_target, side="left") + 1)
+    component_count = min(component_count, vt.shape[0], matrix.shape[1])
+    return vt[:component_count].T
+
+
+def pca_subspace_metrics(source_matrix: np.ndarray, target_matrix: np.ndarray) -> Tuple[float, float]:
+    """Compare PCA subspaces using principal-angle cosines.
+
+    Returns:
+      mean_principal_angle_degrees
+      normalised_mean_alignment
+
+    Normalised mean alignment is the mean squared cosine across the paired
+    principal directions, so it is 1 for identical subspaces and 0 for fully
+    orthogonal subspaces.
+    """
+    source_components = pca_components(source_matrix)
+    target_components = pca_components(target_matrix)
+
+    if source_components.shape[1] == 0 or target_components.shape[1] == 0:
+        return 90.0, 0.0
+
+    overlap = source_components.T @ target_components
+    cosines = np.linalg.svd(overlap, compute_uv=False)
+    cosines = np.clip(np.asarray(cosines, dtype=np.float64), 0.0, 1.0)
+
+    mean_principal_angle = float(np.mean(np.degrees(np.arccos(cosines))))
+    normalised_mean_alignment = float(np.mean(cosines**2))
+    return mean_principal_angle, normalised_mean_alignment
+
+
+@torch.no_grad()
+def compute_pca_subspace_metrics(
+    model: nn.Module,
+    source_x: np.ndarray,
+    target_x: np.ndarray,
+    device: torch.device,
+) -> Tuple[float, float]:
+    """Compute PCA subspace overlap for final-layer source and target activations."""
+    model.eval()
+
+    if isinstance(model, BottleneckMLP):
+        source_tensor = model.bottleneck_features(torch.from_numpy(source_x.astype(np.float32)).to(device))
+        target_tensor = model.bottleneck_features(torch.from_numpy(target_x.astype(np.float32)).to(device))
+    elif isinstance(model, PlainMLP):
+        source_tensor = model.hidden_features(torch.from_numpy(source_x.astype(np.float32)).to(device))
+        target_tensor = model.hidden_features(torch.from_numpy(target_x.astype(np.float32)).to(device))
+    else:
+        raise TypeError("PCA subspace analysis requires BottleneckMLP or PlainMLP.")
+
+    source_matrix = source_tensor.detach().cpu().numpy()
+    target_matrix = target_tensor.detach().cpu().numpy()
+    return pca_subspace_metrics(source_matrix, target_matrix)
 
 
 if __name__ == "__main__":
