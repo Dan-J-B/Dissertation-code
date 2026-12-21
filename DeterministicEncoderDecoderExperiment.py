@@ -109,9 +109,9 @@ def train_model(
     latent_dim: int,
     device: torch.device,
     batch_size: int = 128,
-    lr: float = 1e-3,
+    lr: float = 1e-4,
     epochs: int = 800,
-    patience: int = 25,
+    patience: int = 100,
     weight_decay: float = 0.0,
 ) -> tuple[DeterministicEncoderDecoderMLP, dict[str, list[float]], float, float]:
     """Train a deterministic encoder-decoder with validation-MSE checkpointing."""
@@ -125,6 +125,11 @@ def train_model(
         model.parameters(),
         lr=lr,
         weight_decay=weight_decay,
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+        eta_min=1e-6,
     )
     loss_fn = nn.MSELoss()
     train_loader = make_loader(x_train, y_train, batch_size, shuffle=True)
@@ -175,6 +180,8 @@ def train_model(
 
         if stale_epochs >= patience:
             break
+
+        scheduler.step()
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -246,6 +253,7 @@ def run_sweep(
     seeds: List[int],
     target_shift: float,
     output_prefix: str,
+    lr: float = 1e-4,
 ) -> List[SweepResult]:
     if not parameters or not seeds:
         raise ValueError("At least one parameter value and one seed are required.")
@@ -256,11 +264,12 @@ def run_sweep(
     print(f"Parameter values: {parameters}")
     print(f"Seeds: {seeds}")
     print(f"Target nuisance shift: {target_shift}")
+    print(f"Learning rate: {lr}")
 
     results: List[SweepResult] = []
     for parameter in parameters:
         per_seed_metrics: List[SeedMetrics] = []
-        latent_dim = int(parameter) if sweep_kind == "latent_dim" else 8
+        latent_dim = int(parameter) if sweep_kind == "latent_dim" else 64
         weight_decay = parameter if sweep_kind == "weight_decay" else 0.0
 
         for seed in seeds:
@@ -274,13 +283,13 @@ def run_sweep(
                 y_train=source.y_train,
                 x_val=source.x_test,
                 y_val=source.y_test,
-                hidden_dim=32,
+                hidden_dim=64,
                 latent_dim=latent_dim,
                 device=device,
                 batch_size=128,
-                lr=1e-3,
+                lr=lr,
                 epochs=800,
-                patience=25,
+                patience=100,
                 weight_decay=weight_decay,
             )
 
@@ -519,6 +528,7 @@ def run_bottleneck_sweep(
     latent_dimensions: List[int] | None = None,
     seeds: List[int] | None = None,
     target_shift: float = 2.5,
+    lr: float = 1e-4,
 ) -> List[SweepResult]:
     if latent_dimensions is None:
         latent_dimensions = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
@@ -546,6 +556,7 @@ def run_bottleneck_sweep(
         seeds=seeds,
         target_shift=target_shift,
         output_prefix="deterministic_bottleneck",
+        lr=lr,
     )
 
 
@@ -553,6 +564,7 @@ def run_weight_decay_sweep(
     weight_decay_values: List[float] | None = None,
     seeds: List[int] | None = None,
     target_shift: float = 2.5,
+    lr: float = 1e-4,
 ) -> List[SweepResult]:
     if weight_decay_values is None:
         weight_decay_values = [
@@ -591,6 +603,7 @@ def run_weight_decay_sweep(
         seeds=seeds,
         target_shift=target_shift,
         output_prefix="deterministic_weight_decay",
+        lr=lr,
     )
 
 

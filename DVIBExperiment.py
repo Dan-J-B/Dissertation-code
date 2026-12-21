@@ -223,9 +223,9 @@ def train_model(
     device: torch.device,
     decoder_variance: float = 0.01,
     batch_size: int = 128,
-    lr: float = 1e-3,
+    lr: float = 1e-4,
     epochs: int = 800,
-    patience: int = 25,
+    patience: int = 100,
 ) -> TrainingResult:
     """Train DVIB with validation-MSE checkpointing."""
     if beta < 0.0:
@@ -243,6 +243,11 @@ def train_model(
         decoder_variance=decoder_variance,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+        eta_min=1e-6,
+    )
     train_loader = make_loader(x_train, y_train, batch_size, shuffle=True)
     val_loader = make_loader(x_val, y_val, batch_size, shuffle=False)
 
@@ -337,6 +342,8 @@ def train_model(
 
         if stale_epochs >= patience:
             break
+
+        scheduler.step()
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -454,6 +461,7 @@ def run_beta_sweep(
     beta_values: List[float] | None = None,
     seeds: List[int] | None = None,
     target_shift: float = 2.5,
+    lr: float = 1e-4,
 ) -> List[SweepResult]:
     """Run a fixed-latent-dimension DVIB beta sweep."""
     if beta_values is None:
@@ -486,6 +494,7 @@ def run_beta_sweep(
     print(f"Beta values: {beta_values}")
     print(f"Seeds: {seeds}")
     print(f"Target nuisance shift: {target_shift}")
+    print(f"Learning rate: {lr}")
 
     results: List[SweepResult] = []
     for beta in beta_values:
@@ -501,15 +510,15 @@ def run_beta_sweep(
                 y_train=source.y_train,
                 x_val=source.x_test,
                 y_val=source.y_test,
-                hidden_dim=32,
-                latent_dim=8,
+                hidden_dim=64,
+                latent_dim=64,
                 beta=beta,
                 device=device,
                 decoder_variance=0.01,
                 batch_size=128,
-                lr=1e-3,
+                lr=lr,
                 epochs=800,
-                patience=25,
+                patience=100,
             )
             model = training.model
 
